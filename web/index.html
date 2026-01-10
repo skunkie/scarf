@@ -23,9 +23,12 @@
         #login-form { display: flex; flex-direction: column; gap: 1rem; padding: 2rem; background: var(--header-bg); border-radius: 8px; }
 
         #app-container { display: none; }
-        nav { display: flex; gap: 1rem; border-bottom: 1px solid var(--border-color); margin-bottom: 2rem; }
+        nav { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-color); margin-bottom: 2rem; padding: 0 0.5rem; }
+        .nav-left { display: flex; gap: 1rem; }
         nav button { background: none; border: none; padding: 1rem; font-size: 1rem; cursor: pointer; color: var(--text-color); border-bottom: 2px solid transparent; }
         nav button.active { border-bottom-color: var(--primary-color); }
+        #logout-btn { background-color: var(--error-color); border-color: var(--error-color); padding: 0.5rem 1rem; margin-left: auto; }
+        #logout-btn:hover { background-color: #d93636; }
         .page { display: none; }
         .page.active { display: block; }
 
@@ -162,7 +165,7 @@
     </style>
 </head>
 <body>
-    <div id="login-screen">
+    <div id="login-screen" style="display: none;">
         <form id="login-form">
             <h2>🧣 Scarf Login</h2>
             <input type="password" id="password-input" placeholder="Password" required>
@@ -171,12 +174,15 @@
         </form>
     </div>
 
-    <main id="app-container">
-        <nav id="nav-buttons">
-            <button data-page="search-page" class="active">Search</button>
-            <button data-page="logs-page">Logs</button>
-            <button data-page="status-page">Indexers</button>
-            <button data-page="stats-page">Stats</button>
+    <main id="app-container" style="display: none;">
+        <nav>
+            <div class="nav-left">
+                <button data-page="search-page" class="active">Search</button>
+                <button data-page="logs-page">Logs</button>
+                <button data-page="status-page">Indexers</button>
+                <button data-page="stats-page">Stats</button>
+            </div>
+            <button id="logout-btn">Logout</button>
         </nav>
 
         <div id="search-page" class="page active">
@@ -273,7 +279,6 @@
                 </div>
             </div>
         </div>
-
     </main>
 
     <div id="settings-modal" class="modal-backdrop">
@@ -292,7 +297,7 @@
         document.addEventListener('DOMContentLoaded', () => {
             // --- App State ---
             const state = {
-                sessionToken: '',
+                sessionToken: localStorage.getItem('scarf_token') || '',
                 allIndexersData: {},
                 allResults: [],
                 currentPage: 1,
@@ -301,51 +306,178 @@
                 currentSearch: { indexer: 'all', query: '', cat: '' },
                 isLoading: false,
                 statsInterval: null,
+                logWebSocket: null,
             };
 
             // --- DOM Elements ---
             const loginScreen = document.getElementById('login-screen');
             const appContainer = document.getElementById('app-container');
             const loginForm = document.getElementById('login-form');
+            const loginError = document.getElementById('login-error');
+            const logoutBtn = document.getElementById('logout-btn');
+            const passwordInput = document.getElementById('password-input');
             const searchForm = document.getElementById('search-form');
             const resultsTable = document.getElementById('results-table');
             const resultsBody = document.getElementById('results-body');
             const searchStatus = document.getElementById('search-status');
             const paginationControls = document.getElementById('pagination-controls');
 
+            // --- INITIAL AUTH CHECK ---
+            async function checkAuth() {
+                if (!state.sessionToken) {
+                    showLoginForm();
+                    return;
+                }
+
+                try {
+                    const response = await fetch('/api/v1/indexers', {
+                        headers: { 'Authorization': `Bearer ${state.sessionToken}` }
+                    });
+
+                    if (response.status === 401) {
+                        localStorage.removeItem('scarf_token');
+                        state.sessionToken = '';
+                        showLoginForm();
+                    } else if (response.ok) {
+                        hideLoginForm();
+                        initializeApp();
+                    } else {
+                        showLoginForm();
+                    }
+                } catch (error) {
+                    console.error('Auth check failed:', error);
+                    showLoginForm();
+                }
+            }
+
+            function showLoginForm() {
+                loginScreen.style.display = 'flex';
+                appContainer.style.display = 'none';
+            }
+
+            function hideLoginForm() {
+                loginScreen.style.display = 'none';
+                appContainer.style.display = 'block';
+            }
+
+            // --- LOGOUT FUNCTIONALITY ---
+            function setupLogout() {
+                if (!logoutBtn) return;
+                
+                logoutBtn.addEventListener('click', () => {
+                    // Remove token from localStorage
+                    localStorage.removeItem('scarf_token');
+                    
+                    // Clear any intervals
+                    if (state.statsInterval) {
+                        clearInterval(state.statsInterval);
+                        state.statsInterval = null;
+                    }
+                    
+                    // Close WebSocket connection if open
+                    if (state.logWebSocket) {
+                        state.logWebSocket.close();
+                        state.logWebSocket = null;
+                    }
+                    
+                    // Reset state
+                    state.sessionToken = '';
+                    state.allIndexersData = {};
+                    state.allResults = [];
+                    
+                    // Clear password field for security
+                    passwordInput.value = '';
+                    
+                    // Show login form, hide app
+                    showLoginForm();
+                    
+                    // Clear any login error messages
+                    if (loginError) {
+                        loginError.textContent = '';
+                    }
+                });
+            }
+
             // --- AUTHENTICATION ---
             loginForm.addEventListener('submit', async (e) => {
                 e.preventDefault();
-                const passwordInput = document.getElementById('password-input');
-                const loginError = document.getElementById('login-error');
                 loginError.textContent = '';
+                
                 try {
                     const response = await fetch('/api/v1/login', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ password: passwordInput.value })
                     });
-                    if (!response.ok) throw new Error('Incorrect password');
+                    
+                    if (!response.ok) {
+                        const error = await response.json().catch(() => ({}));
+                        throw new Error(error.error || 'Incorrect password');
+                    }
+                    
                     const { token } = await response.json();
+                    if (!token) throw new Error('No token received');
+                    
+                    localStorage.setItem('scarf_token', token);
                     state.sessionToken = token;
-                    loginScreen.style.display = 'none';
-                    appContainer.style.display = 'block';
+                    passwordInput.value = '';
+                    
+                    hideLoginForm();
                     initializeApp();
+                    
                 } catch (error) {
                     loginError.textContent = error.message;
                 }
             });
 
+            // --- AUTHENTICATED FETCH FUNCTION ---
+            async function fetchWithAuth(url, options = {}) {
+                const headers = {
+                    ...options.headers,
+                    'Authorization': `Bearer ${state.sessionToken}`
+                };
+                
+                if (options.body && typeof options.body === 'object') {
+                    headers['Content-Type'] = 'application/json';
+                    options.body = JSON.stringify(options.body);
+                }
+                
+                const response = await fetch(url, { ...options, headers });
+                
+                if (response.status === 401) {
+                    localStorage.removeItem('scarf_token');
+                    state.sessionToken = '';
+                    showLoginForm();
+                    throw new Error('Session expired. Please login again.');
+                }
+                
+                return response;
+            }
+
             // --- APP INITIALIZATION ---
             function initializeApp() {
-                document.getElementById('nav-buttons').addEventListener('click', (e) => {
-                    if (e.target.tagName === 'BUTTON') {
+                setupNavigation();
+                setupSearchForm();
+                setupTableSorting();
+                setupPagination();
+                setupSettingsModal();
+                setupLogViewer();
+                setupStatusFilter();
+                setupLogout();
+                loadInitialData();
+            }
+
+            function setupNavigation() {
+                const navLeft = document.querySelector('.nav-left');
+                if (!navLeft) return;
+                
+                navLeft.addEventListener('click', (e) => {
+                    if (e.target.tagName === 'BUTTON' && e.target.dataset.page) {
                         const pageId = e.target.dataset.page;
-                        document.querySelector('#nav-buttons .active').classList.remove('active');
+                        document.querySelector('.nav-left .active').classList.remove('active');
                         e.target.classList.add('active');
                         document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.id === pageId));
 
-                        // Handle stats interval
                         clearInterval(state.statsInterval);
                         if (pageId === 'stats-page') {
                             loadStats();
@@ -353,23 +485,126 @@
                         }
                     }
                 });
-                searchForm.addEventListener('submit', handleSearchSubmit);
-                document.querySelector('#results-table thead').addEventListener('click', handleSortClick);
-                document.getElementById('prev-page-btn').addEventListener('click', () => { if (state.currentPage > 1) { state.currentPage--; renderCurrentPage(); } });
-                document.getElementById('next-page-btn').addEventListener('click', () => { const totalPages = Math.ceil(state.allResults.length / state.resultsPerPage); if (state.currentPage < totalPages) { state.currentPage++; renderCurrentPage(); } });
+            }
 
-                setupSettingsModal();
-                loadInitialData();
-                setupLogViewer();
-                document.getElementById('type-filter').addEventListener('change', renderStatusGrid);
+            function setupSearchForm() {
+                if (searchForm) {
+                    searchForm.addEventListener('submit', handleSearchSubmit);
+                }
+            }
+
+            function setupTableSorting() {
+                const tableHead = document.querySelector('#results-table thead');
+                if (tableHead) {
+                    tableHead.addEventListener('click', handleSortClick);
+                }
+            }
+
+            function setupPagination() {
+                const prevPageBtn = document.getElementById('prev-page-btn');
+                const nextPageBtn = document.getElementById('next-page-btn');
+                if (prevPageBtn) {
+                    prevPageBtn.addEventListener('click', () => { 
+                        if (state.currentPage > 1) { 
+                            state.currentPage--; 
+                            renderCurrentPage(); 
+                        } 
+                    });
+                }
+                if (nextPageBtn) {
+                    nextPageBtn.addEventListener('click', () => { 
+                        const totalPages = Math.ceil(state.allResults.length / state.resultsPerPage); 
+                        if (state.currentPage < totalPages) { 
+                            state.currentPage++; 
+                            renderCurrentPage(); 
+                        } 
+                    });
+                }
+            }
+
+            function setupSettingsModal() {
+                const modal = document.getElementById('settings-modal');
+                const closeBtn = document.querySelector('.modal-close');
+                
+                if (closeBtn) {
+                    closeBtn.addEventListener('click', () => {
+                        modal.style.display = "none";
+                    });
+                }
+                
+                window.addEventListener('click', (event) => { 
+                    if (event.target === modal) {
+                        modal.style.display = "none";
+                    }
+                });
+
+                const form = document.getElementById('settings-modal-form');
+                if (form) {
+                    form.addEventListener('submit', handleSettingsSubmit);
+                }
+            }
+
+            function setupLogViewer() {
+                const logContainer = document.getElementById('log-container');
+                const logFilter = document.getElementById('log-filter');
+                
+                if (logContainer && state.sessionToken) {
+                    // Close existing WebSocket if any
+                    if (state.logWebSocket) {
+                        state.logWebSocket.close();
+                    }
+                    
+                    state.logWebSocket = new WebSocket(`ws://${window.location.host}/api/v1/logs?token=${state.sessionToken}`);
+                    
+                    state.logWebSocket.onmessage = (event) => {
+                        const logLine = document.createElement('div');
+                        logLine.className = 'log-line';
+                        logLine.textContent = event.data;
+                        logContainer.appendChild(logLine);
+                        if (logContainer.scrollHeight - logContainer.scrollTop < logContainer.clientHeight + 200) {
+                            logContainer.scrollTop = logContainer.scrollHeight;
+                        }
+                        applyLogFilter();
+                    };
+                    
+                    state.logWebSocket.onerror = (error) => {
+                        console.error('WebSocket error:', error);
+                    };
+                    
+                    state.logWebSocket.onclose = () => {
+                        console.log('WebSocket connection closed');
+                    };
+                    
+                    if (logFilter) {
+                        logFilter.addEventListener('input', applyLogFilter);
+                    }
+                    
+                    function applyLogFilter() {
+                        const filterText = logFilter.value.toLowerCase();
+                        logContainer.querySelectorAll('.log-line').forEach(line => {
+                            line.style.display = line.textContent.toLowerCase().includes(filterText) ? '' : 'none';
+                        });
+                    }
+                }
+            }
+
+            function setupStatusFilter() {
+                const typeFilter = document.getElementById('type-filter');
+                if (typeFilter) {
+                    typeFilter.addEventListener('change', renderStatusGrid);
+                }
             }
 
             // --- DATA LOADING & API CALLS ---
             async function loadInitialData() {
-                await fetchIndexerData();
-                populateIndexerDropdown();
-                renderStatusGrid();
-                setupFlexgetURL();
+                try {
+                    await fetchIndexerData();
+                    populateIndexerDropdown();
+                    renderStatusGrid();
+                    setupFlexgetURL();
+                } catch (error) {
+                    console.error('Failed to load initial data:', error);
+                }
             }
 
             async function fetchIndexerData() {
@@ -377,18 +612,20 @@
                 state.allIndexersData = await response.json();
             }
 
-            function handleSearchSubmit(e) {
+            async function handleSearchSubmit(e) {
                 e.preventDefault();
                 const formData = new FormData(e.target);
                 state.currentSearch.indexer = formData.get('indexer');
                 state.currentSearch.query = formData.get('q');
                 state.currentSearch.cat = formData.get('cat');
-                state.currentSort = state.currentSearch.indexer === 'all' ? { key: 'Seeders', direction: 'desc' } : { key: 'PublishDate', direction: 'desc' };
+                state.currentSort = state.currentSearch.indexer === 'all' ? 
+                    { key: 'Seeders', direction: 'desc' } : 
+                    { key: 'PublishDate', direction: 'desc' };
 
                 // Disable indexer column if not searching all
                 toggleIndexerColumn();
 
-                fetchAllResults();
+                await fetchAllResults();
             }
 
             async function fetchAllResults() {
@@ -469,7 +706,7 @@
                     // Top Indexer Failures
                     const failuresList = document.getElementById('indexer-failures-list');
                     failuresList.innerHTML = '';
-                    const topFailures = Object.entries(stats.top_failures).sort(([,a],[,b]) => b - a);
+                    const topFailures = Object.entries(stats.top_failures || {}).sort(([,a],[,b]) => b - a);
                     if (topFailures.length > 0) {
                         topFailures.forEach(([name, count]) => {
                             const li = document.createElement('li');
@@ -500,9 +737,11 @@
             
             function renderBarChart(containerId, data) {
                 const container = document.getElementById(containerId);
+                if (!container) return;
+                
                 container.innerHTML = '';
-                const sortedData = Object.entries(data).sort(([,a],[,b]) => b - a);
-                const maxVal = Math.max(...Object.values(data), 1);
+                const sortedData = Object.entries(data || {}).sort(([,a],[,b]) => b - a);
+                const maxVal = Math.max(...Object.values(data || {}), 1);
 
                 if (sortedData.length > 0) {
                     sortedData.forEach(([key, value]) => {
@@ -560,6 +799,8 @@
 
             function populateIndexerDropdown() {
                 const indexerSelect = document.getElementById('indexer-select');
+                if (!indexerSelect) return;
+                
                 indexerSelect.innerHTML = '<option value="all">All Indexers</option>';
                 Object.entries(state.allIndexersData).sort(([,a],[,b]) => a.name.localeCompare(b.name)).forEach(([key, indexer]) => {
                     if (indexer.enabled) {
@@ -575,10 +816,13 @@
 
             function updateCategoryDropdown() {
                 const categorySelect = document.getElementById('category-select');
-                const selectedIndexerKey = document.getElementById('indexer-select').value;
+                if (!categorySelect) return;
+                
                 categorySelect.innerHTML = '<option value="">All Categories</option>';
 
                 let categories = {};
+                const selectedIndexerKey = document.getElementById('indexer-select')?.value || 'all';
+                
                 if (selectedIndexerKey === 'all') {
                     Object.values(state.allIndexersData).forEach(idx => {
                         if (idx.enabled) Object.assign(categories, idx.categories);
@@ -597,6 +841,8 @@
 
             function renderStatusGrid() {
                 const statusGrid = document.getElementById('status-grid');
+                if (!statusGrid) return;
+                
                 const filter = document.getElementById('type-filter').value;
                 statusGrid.innerHTML = '';
 
@@ -622,57 +868,103 @@
                     statusGrid.appendChild(card);
                 });
 
-                statusGrid.onclick = handleStatusGridClick;
-                statusGrid.onchange = handleStatusGridChange;
-                document.getElementById('test-all-btn').onclick = () => document.querySelectorAll('.test-btn').forEach(btn => btn.click());
+                statusGrid.addEventListener('click', handleStatusGridClick);
+                statusGrid.addEventListener('change', handleStatusGridChange);
+                
+                const testAllBtn = document.getElementById('test-all-btn');
+                if (testAllBtn) {
+                    testAllBtn.onclick = () => document.querySelectorAll('.test-btn').forEach(btn => btn.click());
+                }
             }
 
-            // --- Settings Modal Logic ---
-            function setupSettingsModal() {
-                const modal = document.getElementById('settings-modal');
-                document.querySelector('.modal-close').onclick = () => modal.style.display = "none";
-                window.onclick = (event) => { if (event.target == modal) modal.style.display = "none"; };
+            async function handleStatusGridClick(e) {
+                const key = e.target.dataset.key;
+                if (!key) return;
 
-                document.getElementById('settings-modal-form').addEventListener('submit', async (e) => {
-                    e.preventDefault();
-                    const formData = new FormData(e.target);
-                    const key = formData.get('key');
-                    const config = {};
-                    formData.forEach((value, name) => {
-                        if (name !== 'key') config[name] = value;
-                    });
-
-                    const indexer = state.allIndexersData[key];
-                    indexer.settings?.forEach(setting => {
-                        if (setting.type === 'checkbox' && !config.hasOwnProperty(setting.name)) {
-                            config[setting.name] = "false";
-                        }
-                    });
-
-                    const statusEl = document.getElementById('settings-modal-status');
-                    statusEl.textContent = 'Saving...';
-
+                if (e.target.matches('.test-btn')) {
+                    const statusText = document.getElementById(`status-text-${key}`);
+                    statusText.textContent = 'Testing...';
+                    const response = await fetchWithAuth(`/api/v1/test_indexer?indexer=${key}`);
+                    const data = await response.json();
+                    statusText.textContent = data.ok ? '🟢 OK' : `🔴 Failed: ${data.error}`;
+                } else if (e.target.matches('.copy-btn')) {
                     try {
-                        const response = await fetchWithAuth('/api/v1/indexer/config', {
-                            method: 'POST', body: JSON.stringify({ key, config })
-                        });
-                        if (!response.ok) throw new Error('Failed to save configuration.');
-
-                        statusEl.textContent = '✅ Saved successfully!';
-                        await fetchIndexerData();
-                        setTimeout(() => modal.style.display = "none", 1500);
+                        const apiKey = (await (await fetchWithAuth('/api/v1/flexget_key')).json()).key;
+                        navigator.clipboard.writeText(`${window.location.origin}/torznab/${key}?apikey=${apiKey}`);
+                        e.target.textContent = 'Copied!';
+                        setTimeout(() => e.target.textContent = '📝 Copy Link', 1500);
                     } catch (error) {
-                        statusEl.textContent = `Error: ${error.message}`;
+                        console.error('Failed to copy URL:', error);
+                    }
+                } else if (e.target.matches('.settings-btn')) {
+                    openSettingsModal(key);
+                }
+            }
+
+            async function handleStatusGridChange(e) {
+                if (e.target.matches('.enable-switch')) {
+                    const key = e.target.dataset.key;
+                    const enabled = e.target.checked;
+                    try {
+                        const response = await fetchWithAuth('/api/v1/indexer/toggle', {
+                            method: 'POST', 
+                            body: JSON.stringify({ key, enabled })
+                        });
+                        if (!response.ok) throw new Error('Failed to toggle indexer');
+                        state.allIndexersData[key].enabled = enabled;
+                        populateIndexerDropdown();
+                    } catch (error) {
+                        console.error(error);
+                        e.target.checked = !enabled;
+                    }
+                }
+            }
+
+            // --- SETTINGS MODAL ---
+            async function handleSettingsSubmit(e) {
+                e.preventDefault();
+                const formData = new FormData(e.target);
+                const key = formData.get('key');
+                const config = {};
+                formData.forEach((value, name) => {
+                    if (name !== 'key') config[name] = value;
+                });
+
+                const indexer = state.allIndexersData[key];
+                indexer.settings?.forEach(setting => {
+                    if (setting.type === 'checkbox' && !config.hasOwnProperty(setting.name)) {
+                        config[setting.name] = "false";
                     }
                 });
+
+                const statusEl = document.getElementById('settings-modal-status');
+                statusEl.textContent = 'Saving...';
+
+                try {
+                    const response = await fetchWithAuth('/api/v1/indexer/config', {
+                        method: 'POST', 
+                        body: JSON.stringify({ key, config })
+                    });
+                    if (!response.ok) throw new Error('Failed to save configuration.');
+
+                    statusEl.textContent = '✅ Saved successfully!';
+                    await fetchIndexerData();
+                    setTimeout(() => {
+                        document.getElementById('settings-modal').style.display = "none";
+                    }, 1500);
+                } catch (error) {
+                    statusEl.textContent = `Error: ${error.message}`;
+                }
             }
 
             function openSettingsModal(key) {
-                const indexer = state.allIndexersData[key];
-                if (!indexer) return;
-
                 const modal = document.getElementById('settings-modal');
                 const form = document.getElementById('settings-modal-form');
+                
+                if (!modal || !form) return;
+
+                const indexer = state.allIndexersData[key];
+                if (!indexer) return;
 
                 document.getElementById('settings-modal-title').textContent = `${indexer.name} Settings`;
                 document.getElementById('settings-modal-desc').textContent = indexer.description;
@@ -738,45 +1030,7 @@
                 modal.style.display = 'flex';
             }
 
-            async function handleStatusGridClick(e) {
-                const key = e.target.dataset.key;
-                if (!key) return;
-
-                if (e.target.matches('.test-btn')) {
-                    const statusText = document.getElementById(`status-text-${key}`);
-                    statusText.textContent = 'Testing...';
-                    const response = await fetchWithAuth(`/api/v1/test_indexer?indexer=${key}`);
-                    const data = await response.json();
-                    statusText.textContent = data.ok ? '🟢 OK' : `🔴 Failed: ${data.error}`;
-                } else if (e.target.matches('.copy-btn')) {
-                    const apiKey = (await (await fetchWithAuth('/api/v1/flexget_key')).json()).key;
-                    navigator.clipboard.writeText(`${window.location.origin}/torznab/${key}?apikey=${apiKey}`);
-                    e.target.textContent = 'Copied!';
-                    setTimeout(() => e.target.textContent = '📝 Copy Link', 1500);
-                } else if (e.target.matches('.settings-btn')) {
-                    openSettingsModal(key);
-                }
-            }
-            async function handleStatusGridChange(e) {
-                if (e.target.matches('.enable-switch')) {
-                    const key = e.target.dataset.key;
-                    const enabled = e.target.checked;
-                    try {
-                        const response = await fetchWithAuth('/api/v1/indexer/toggle', {
-                            method: 'POST', body: JSON.stringify({ key, enabled })
-                        });
-                        if (!response.ok) throw new Error('Failed to toggle indexer');
-                        state.allIndexersData[key].enabled = enabled;
-                        populateIndexerDropdown();
-                    } catch (error) {
-                        console.error(error);
-                        e.target.checked = !enabled;
-                    }
-                }
-            }
-
-            // --- RENDER & HELPER Functions ---
-
+            // --- RENDER FUNCTIONS ---
             function toggleIndexerColumn() {
                 const isAllSearch = document.getElementById('indexer-select').value === 'all';
                 document.querySelectorAll('.indexer-col').forEach(col => {
@@ -846,41 +1100,16 @@
             }
 
             async function setupFlexgetURL() {
-                const flexgetRes = await fetchWithAuth('/api/v1/flexget_key');
-                const flexgetData = await flexgetRes.json();
-                document.getElementById('flexget-url-input').value = `${window.location.origin}/torznab/all?apikey=${flexgetData.key}`;
-            }
-
-            function setupLogViewer() {
-                const logContainer = document.getElementById('log-container');
-                const logFilter = document.getElementById('log-filter');
-                const ws = new WebSocket(`ws://${window.location.host}/api/v1/logs?token=${state.sessionToken}`);
-                ws.onmessage = (event) => {
-                    const logLine = document.createElement('div');
-                    logLine.className = 'log-line';
-                    logLine.textContent = event.data;
-                    logContainer.appendChild(logLine);
-                    if (logContainer.scrollHeight - logContainer.scrollTop < logContainer.clientHeight + 200) {
-                        logContainer.scrollTop = logContainer.scrollHeight;
+                try {
+                    const flexgetRes = await fetchWithAuth('/api/v1/flexget_key');
+                    const flexgetData = await flexgetRes.json();
+                    const input = document.getElementById('flexget-url-input');
+                    if (input) {
+                        input.value = `${window.location.origin}/torznab/all?apikey=${flexgetData.key}`;
                     }
-                    applyLogFilter();
-                };
-                logFilter.addEventListener('input', applyLogFilter);
-                function applyLogFilter() {
-                    const filterText = logFilter.value.toLowerCase();
-                    logContainer.querySelectorAll('.log-line').forEach(line => {
-                        line.style.display = line.textContent.toLowerCase().includes(filterText) ? '' : 'none';
-                    });
+                } catch (error) {
+                    console.error('Failed to get Flexget URL:', error);
                 }
-            }
-
-            async function fetchWithAuth(url, options = {}) {
-                const headers = { ...options.headers };
-                headers['Authorization'] = `Bearer ${state.sessionToken}`;
-                if (options.body) headers['Content-Type'] = 'application/json';
-                const response = await fetch(url, { ...options, headers });
-                if (response.status === 401) window.location.reload();
-                return response;
             }
 
             function formatBytes(bytes, decimals = 2) {
@@ -891,6 +1120,9 @@
                 const i = Math.floor(Math.log(bytes) / Math.log(k));
                 return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
             }
+
+            // --- START APP ---
+            checkAuth();
         });
     </script>
 </body>
